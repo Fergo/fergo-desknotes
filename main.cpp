@@ -206,7 +206,7 @@ void restore() {
     if (!readFile(rtf, rich))
         rich.clear();
     if (!readFile(txt, plain)) {
-        MessageBox(nullptr, L"Could not read nota.txt. Check the file permissions.", L"DeskNotes",
+        MessageBox(nullptr, L"Could not read notes.txt. Check the file permissions.", L"DeskNotes",
                    MB_ICONERROR);
         PostMessage(host, WM_CLOSE, 0, 0);
         return;
@@ -751,6 +751,15 @@ LRESULT CALLBACK controller(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProc(h, m, w, l);
 }
 
+// Migrate each file independently so an interrupted upgrade can resume without overwriting newer data.
+bool migrateFile(const wstring &oldPath, const wstring &newPath) {
+    if (GetFileAttributesW(newPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        return true;
+    if (GetLastError() != ERROR_FILE_NOT_FOUND)
+        return false;
+    return MoveFileW(oldPath.c_str(), newPath.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     app = instance;
     SetProcessDPIAware();
@@ -764,8 +773,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     // Windows may launch us from another directory. Keep all files beside the executable.
     dir = exe.substr(0, exe.find_last_of(L"\\/") + 1);
     ini = dir + L"config.ini";
-    txt = dir + L"nota.txt";
-    rtf = dir + L"nota.rtf";
+    txt = dir + L"notes.txt";
+    rtf = dir + L"notes.rtf";
+    if (!migrateFile(dir + L"nota.txt", txt) || !migrateFile(dir + L"nota.rtf", rtf)) {
+        MessageBox(nullptr, L"Could not migrate the note files. Check the folder permissions and try again.",
+                   L"DeskNotes", MB_ICONERROR);
+        CloseHandle(mutex);
+        OleUninitialize();
+        return 1;
+    }
     paper = setting(L"Color", paper);
     ink = setting(L"FontColor", ink);
     GetPrivateProfileStringW(L"Note", L"FontName", L"Segoe UI", face, LF_FACESIZE, ini.c_str());

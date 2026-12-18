@@ -35,13 +35,15 @@ The toolbar buttons apply formatting directly to selected text. Ctrl+V pastes pl
 
 DeskNotes saves your note 500 ms after you stop typing, when the editor loses focus, and when you exit.
 
-- `nota.txt` stores the text in UTF-8.
-- `nota.rtf` preserves formatting, including bullets as paragraph formatting.
+- `notes.txt` stores the text in UTF-8.
+- `notes.rtf` preserves formatting, including bullets as paragraph formatting.
 - `config.ini` stores the note's position, dimensions, font, font size, text color, and background color.
 
-Close DeskNotes before editing `nota.txt` in another application. If the text in the two files differs, DeskNotes uses the plain text and discards the formatting.
+Close DeskNotes before editing `notes.txt` in another application. If the text in the two files differs, DeskNotes uses the plain text and discards the formatting.
 
 ## Building
+
+Download [w64devkit for Windows x64](https://github.com/skeeto/w64devkit/releases/latest) and extract it into the project's `.tools` folder. The compiler should be at `.tools\w64devkit\bin\g++.exe`.
 
 Close the app and run the following command in PowerShell from the project folder.
 
@@ -49,7 +51,7 @@ Close the app and run the following command in PowerShell from the project folde
 .\build.ps1
 ```
 
-The build script looks for w64devkit in `.tools\w64devkit` next to `build.ps1`. Extract the toolkit there so that `.tools\w64devkit\bin\g++.exe` exists, or use `-Toolkit` to specify another installation.
+If you already have w64devkit installed elsewhere, use `-Toolkit` to specify its location.
 
 ```powershell
 .\build.ps1 -Toolkit 'C:\w64devkit'
