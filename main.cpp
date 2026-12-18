@@ -9,10 +9,9 @@
 #include <algorithm>
 #include <string>
 #include <vector>
-#include <filesystem>
-#include <fstream>
+#include <cstdio>
+#include <cerrno>
 using namespace std;
-namespace fs = std::filesystem;
 #ifdef DESKNOTES_DEBUG
 constexpr auto instanceName = L"Local\\DeskNotes.Debug";
 constexpr auto trayName = L"DeskNotes (Debug)";
@@ -25,7 +24,7 @@ constexpr auto grip = L"\u283f";
 HWND host, note, edit;
 HINSTANCE app;
 HFONT fontUI;
-fs::path dir, ini, txt, rtf;
+wstring dir, ini, txt, rtf;
 NOTIFYICONDATAW tray{};
 UINT restartMsg;
 COLORREF paper = RGB(255, 242, 169);
@@ -88,14 +87,15 @@ DWORD CALLBACK collect(DWORD_PTR p, LPBYTE b, LONG n, LONG *done)
     *done = n;
     return 0;
 }
-bool replaceFile(const fs::path &path, const string &data)
+bool replaceFile(const wstring &path, const string &data)
 {
     auto tmp = path;
     tmp += L".tmp";
-    ofstream f(tmp, ios::binary | ios::trunc);
-    f.write(data.data(), data.size());
-    f.close();
-    return f.good() && MoveFileEx(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    FILE *f = _wfopen(tmp.c_str(), L"wb");
+    if (!f)
+        return false;
+    bool written = fwrite(data.data(), 1, data.size(), f) == data.size();
+    return fclose(f) == 0 && written && MoveFileEx(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 bool save()
 {
@@ -126,10 +126,17 @@ void changed()
         SetTimer(host, 1, 500, nullptr);
     }
 }
-string readFile(const fs::path &file)
+bool readFile(const wstring &file, string &data)
 {
-    ifstream f(file, ios::binary);
-    return string(istreambuf_iterator<char>(f), {});
+    FILE *f = _wfopen(file.c_str(), L"rb");
+    if (!f)
+        return errno == ENOENT;
+    char buffer[8192];
+    while (size_t count = fread(buffer, 1, sizeof(buffer), f))
+        data.append(buffer, count);
+    bool ok = !ferror(f);
+    fclose(f);
+    return ok;
 }
 void style(int size)
 {
@@ -183,8 +190,10 @@ void pickFont()
 void restore()
 {
     loading = true;
-    string plain = readFile(txt), rich = readFile(rtf);
-    if (GetFileAttributes(txt.c_str()) != INVALID_FILE_ATTRIBUTES && !ifstream(txt, ios::binary))
+    string plain, rich;
+    if (!readFile(rtf, rich))
+        rich.clear();
+    if (!readFile(txt, plain))
     {
         MessageBox(nullptr, L"Could not read nota.txt. Check the file permissions.", L"DeskNotes", MB_ICONERROR);
         PostMessage(host, WM_CLOSE, 0, 0);
@@ -734,10 +743,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     wchar_t path[MAX_PATH];
     GetModuleFileName(nullptr, path, MAX_PATH);
     exe = path;
-    dir = fs::path(path).parent_path();
-    ini = dir / L"config.ini";
-    txt = dir / L"nota.txt";
-    rtf = dir / L"nota.rtf";
+    dir = exe.substr(0, exe.find_last_of(L"\\/") + 1);
+    ini = dir + L"config.ini";
+    txt = dir + L"nota.txt";
+    rtf = dir + L"nota.rtf";
     paper = setting(L"Color", paper);
     ink = setting(L"FontColor", ink);
     GetPrivateProfileStringW(L"Note", L"FontName", L"Segoe UI", face, LF_FACESIZE, ini.c_str());

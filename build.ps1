@@ -11,7 +11,7 @@ if ($Configuration -eq 'Debug') {
     $flags = @('-O0','-g3','-DDESKNOTES_DEBUG')
 } else {
     $out = 'bin'
-    $flags = @('-Os','-s')
+    $flags = @('-Oz','-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-s')
 }
 New-Item -ItemType Directory -Force $out | Out-Null
 & "$Toolkit\bin\windres.exe" resources/DeskNotes.rc -O coff -o "$out\DeskNotes.res.o"
