@@ -468,21 +468,17 @@ LRESULT CALLBACK editorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (m == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000)) {
         bool shift = GetKeyState(VK_SHIFT) & 0x8000;
-        int id = w == 'B'            ? Bold
-                 : w == 'I'          ? Italic
-                 : shift && w == 'X' ? Strike
-                 : shift && w == 'L' ? Bullet
-                                     : 0;
+        if (shift && w == 'S') {
+            save();
+            return 0;
+        }
+        int id = w == 'B' ? Bold : w == 'I' ? Italic : w == 'S' ? Strike : w == 'L' ? Bullet : 0;
         if (id) {
             format(id);
             return 0;
         }
         if (w == 'V') {
             SendMessage(h, WM_PASTE, 0, 0);
-            return 0;
-        }
-        if (w == 'S') {
-            save();
             return 0;
         }
     }
@@ -824,7 +820,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         // Skip character generation for shortcuts already handled by the editor.
         if (!(msg.hwnd == edit && msg.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) &&
               (msg.wParam == 'B' || msg.wParam == 'I' || msg.wParam == 'V' || msg.wParam == 'S' ||
-               ((GetKeyState(VK_SHIFT) & 0x8000) && (msg.wParam == 'X' || msg.wParam == 'L')))))
+               msg.wParam == 'L')))
             TranslateMessage(&msg);
         DispatchMessage(&msg);
     }

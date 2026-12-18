@@ -22,8 +22,8 @@ Starting DeskNotes with Windows is optional. It uses the `DeskNotes` entry under
 | --- | --- | --- |
 | Bold | `*bold*` | Ctrl+B |
 | Italic | `_italic_` | Ctrl+I |
-| Strikethrough | `~strikethrough~` | Ctrl+Shift+X |
-| Bulleted list | A hyphen followed by a space at the start of a paragraph | Ctrl+Shift+L |
+| Strikethrough | `~strikethrough~` | Ctrl+S |
+| Bulleted list | A hyphen followed by a space at the start of a paragraph | Ctrl+L |
 
 Keep both markers in the same paragraph. When you type the closing marker, DeskNotes removes the markers and applies the style. Press Ctrl+Z to undo the conversion.
 
@@ -33,7 +33,7 @@ The toolbar buttons apply formatting directly to selected text. Ctrl+V pastes pl
 
 ## Files and autosave
 
-DeskNotes saves your note 500 ms after you stop typing, when the editor loses focus, and when you exit.
+DeskNotes saves your note 500 ms after you stop typing, when the editor loses focus, and when you exit. Press Ctrl+Shift+S to save immediately.
 
 - `notes.txt` stores the text in UTF-8.
 - `notes.rtf` preserves formatting, including bullets as paragraph formatting.
