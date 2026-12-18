@@ -49,7 +49,7 @@ Close the app and run the following command in PowerShell from the project folde
 .\build.ps1
 ```
 
-By default, the script uses the w64devkit installation from the `fergo-fast-gcode-viewer` project. Use the `-Toolkit` parameter to specify a different installation.
+The build script looks for w64devkit in `.tools\w64devkit` next to `build.ps1`. Extract the toolkit there so that `.tools\w64devkit\bin\g++.exe` exists, or use `-Toolkit` to specify another installation.
 
 ```powershell
 .\build.ps1 -Toolkit 'C:\w64devkit'

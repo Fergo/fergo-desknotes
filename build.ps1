@@ -1,5 +1,5 @@
 param(
-    [string]$Toolkit = 'E:\Dev\fergo-fast-gcode-viewer\.tools\w64devkit',
+    [string]$Toolkit = (Join-Path $PSScriptRoot '.tools\w64devkit'),
     [ValidateSet('Debug','Release')]
     [string]$Configuration = 'Release'
 )
