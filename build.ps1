@@ -13,6 +13,7 @@ if ($Configuration -eq 'Debug') {
     $out = 'bin'
     $flags = @('-Oz','-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-s')
 }
+$flags += '-fstack-protector-strong'
 New-Item -ItemType Directory -Force $out | Out-Null
 & "$Toolkit\bin\windres.exe" resources/DeskNotes.rc -O coff -o "$out\DeskNotes.res.o"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
