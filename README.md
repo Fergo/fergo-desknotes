@@ -1,8 +1,10 @@
 # Fergo DeskNotes
 
-Fergo DeskNotes is a portable sticky note for the Windows desktop. Run `bin\DeskNotes.exe` from a folder you can write to. To move the app, exit through the menu and move the entire `bin` folder.
+Fergo DeskNotes is a portable sticky note for the Windows desktop. Run `DeskNotes.exe` from a folder you can write to.
 
-![Fergo DeskNotes sticky note on Windows](docs/screenshot.png)
+<p align="center">
+  <img src="docs/screenshot.png" alt="Fergo DeskNotes sticky note on Windows">
+</p>
 
 ## Using the note
 
@@ -54,20 +56,3 @@ By default, the script uses the w64devkit installation from the `fergo-fast-gcod
 ```
 
 The x64 executable uses Win32 and RichEdit. The note is a child window of `SHELLDLL_DefView` under `Progman` or `WorkerW`. This internal Explorer window hierarchy can vary across Windows versions. DeskNotes uses the system DPI for scaling and has been tested on Windows 10 build 19045.
-
-## Debugging in VS Code
-
-Open the project folder and select **DeskNotes (GDB)** in **Run and Debug**. To see how the note attaches to the desktop, press F9 on the first statement in `attach()` to set a breakpoint.
-
-| Shortcut | Action |
-| --- | --- |
-| F5 | Build and start debugging |
-| Ctrl+F5 | Run without debugging |
-| Ctrl+Shift+B | Build the Debug version |
-| F10 | Step over |
-| F11 | Step into |
-| Shift+F5 | Stop debugging |
-
-The note labeled **Debug** uses `bin\Debug` and can run alongside the regular note. If the notes overlap, drag the **Debug** bar to separate them. After running with Ctrl+F5, exit the Debug instance through its menu before rebuilding.
-
-To build `bin\DeskNotes.exe`, close the regular instance and run the **DeskNotes: Release** task.
