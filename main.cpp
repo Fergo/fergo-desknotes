@@ -1,0 +1,789 @@
+#define NOMINMAX
+#include <windows.h>
+#include <dlgs.h>
+#include <richedit.h>
+#include <tom.h>
+#include <cwctype>
+#include <shellapi.h>
+#include <shldisp.h>
+#include <algorithm>
+#include <string>
+#include <vector>
+#include <filesystem>
+#include <fstream>
+using namespace std;
+namespace fs = std::filesystem;
+#ifdef DESKNOTES_DEBUG
+constexpr auto instanceName = L"Local\\DeskNotes.Debug";
+constexpr auto trayName = L"DeskNotes (Debug)";
+constexpr auto grip = L"Debug";
+#else
+constexpr auto instanceName = L"Local\\DeskNotes.Single";
+constexpr auto trayName = L"DeskNotes";
+constexpr auto grip = L"\u283f";
+#endif
+HWND host, note, edit;
+HINSTANCE app;
+HFONT fontUI;
+fs::path dir, ini, txt, rtf;
+NOTIFYICONDATAW tray{};
+UINT restartMsg;
+COLORREF paper = RGB(255, 242, 169);
+COLORREF ink = RGB(52, 45, 28);
+wchar_t face[LF_FACESIZE] = L"Segoe UI";
+constexpr int minPt = 8, maxPt = 32;
+int dpi = 96, pt = 12;
+bool dirty = false, loading = false, failed = false, closing = false;
+constexpr UINT iconMsg = WM_APP + 1;
+enum
+{
+    Bold = 1,
+    Italic,
+    Strike,
+    Bullet,
+    Show,
+    OpenFolder,
+    Color,
+    Font,
+    FontColor,
+    Smaller,
+    Larger,
+    Reset,
+    Startup,
+    Quit
+};
+int px(int n) { return MulDiv(n, dpi, 96); }
+int setting(const wchar_t *key, int def)
+{
+    return GetPrivateProfileIntW(L"Note", key, def, ini.c_str());
+}
+void put(const wchar_t *key, int value)
+{
+    WritePrivateProfileStringW(L"Note", key, to_wstring(value).c_str(), ini.c_str());
+}
+void geometry()
+{
+    RECT r;
+    if (!GetWindowRect(note, &r))
+        return;
+    put(L"X", r.left);
+    put(L"Y", r.top);
+    put(L"W", r.right - r.left);
+    put(L"H", r.bottom - r.top);
+}
+string utf8()
+{
+    GETTEXTLENGTHEX len{GTL_NUMCHARS | GTL_USECRLF | GTL_PRECISE, 1200};
+    int n = SendMessage(edit, EM_GETTEXTLENGTHEX, (WPARAM)&len, 0);
+    vector<wchar_t> w(max(n, 0) + 2);
+    GETTEXTEX get{DWORD(w.size() * 2), GT_USECRLF, 1200, nullptr, nullptr};
+    int count = SendMessage(edit, EM_GETTEXTEX, (WPARAM)&get, (LPARAM)w.data());
+    string out(count * 4, 0);
+    out.resize(WideCharToMultiByte(CP_UTF8, 0, w.data(), count, out.data(), out.size(), nullptr, nullptr));
+    return out;
+}
+DWORD CALLBACK collect(DWORD_PTR p, LPBYTE b, LONG n, LONG *done)
+{
+    ((string *)p)->append((char *)b, n);
+    *done = n;
+    return 0;
+}
+bool replaceFile(const fs::path &path, const string &data)
+{
+    auto tmp = path;
+    tmp += L".tmp";
+    ofstream f(tmp, ios::binary | ios::trunc);
+    f.write(data.data(), data.size());
+    f.close();
+    return f.good() && MoveFileEx(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+bool save()
+{
+    KillTimer(host, 1);
+    if (!dirty || !IsWindow(edit))
+        return true;
+    string rich;
+    EDITSTREAM stream{(DWORD_PTR)&rich, 0, collect};
+    SendMessage(edit, EM_STREAMOUT, SF_RTF, (LPARAM)&stream);
+    bool ok = replaceFile(txt, utf8()) && !stream.dwError && replaceFile(rtf, rich);
+    dirty = !ok;
+    if (!ok && !failed)
+    {
+        tray.uFlags = NIF_INFO;
+        lstrcpy(tray.szInfoTitle, L"DeskNotes");
+        lstrcpy(tray.szInfo, L"Could not save the note. Check the folder permissions.");
+        Shell_NotifyIcon(NIM_MODIFY, &tray);
+    }
+    failed = !ok;
+    InvalidateRect(note, nullptr, FALSE);
+    return ok;
+}
+void changed()
+{
+    if (!loading)
+    {
+        dirty = true;
+        SetTimer(host, 1, 500, nullptr);
+    }
+}
+string readFile(const fs::path &file)
+{
+    ifstream f(file, ios::binary);
+    return string(istreambuf_iterator<char>(f), {});
+}
+void style(int size)
+{
+    CHARFORMAT2W c{};
+    c.cbSize = sizeof(c);
+    c.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR;
+    c.yHeight = size * 20;
+    c.crTextColor = ink;
+    lstrcpy(c.szFaceName, face);
+    SendMessage(edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&c);
+}
+void setFontSize(int size)
+{
+    pt = clamp(size, minPt, maxPt);
+    style(pt);
+    put(L"FontSize", pt);
+    changed();
+}
+
+UINT_PTR CALLBACK fontDialog(HWND dialog, UINT message, WPARAM, LPARAM)
+{
+    // Keep bold and italic local to formatted passages.
+    if (message == WM_INITDIALOG)
+        EnableWindow(GetDlgItem(dialog, cmb2), FALSE);
+    return 0;
+}
+
+void pickFont()
+{
+    LOGFONTW font{};
+    font.lfHeight = -MulDiv(pt, dpi, 72);
+    font.lfWeight = FW_NORMAL;
+    font.lfCharSet = DEFAULT_CHARSET;
+    lstrcpy(font.lfFaceName, face);
+    CHOOSEFONTW picker{};
+    picker.lStructSize = sizeof(picker);
+    picker.hwndOwner = host;
+    picker.lpLogFont = &font;
+    picker.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_LIMITSIZE |
+                   CF_FORCEFONTEXIST | CF_NOVERTFONTS | CF_ENABLEHOOK;
+    picker.lpfnHook = fontDialog;
+    picker.nSizeMin = minPt;
+    picker.nSizeMax = maxPt;
+    if (ChooseFontW(&picker))
+    {
+        lstrcpy(face, font.lfFaceName);
+        WritePrivateProfileStringW(L"Note", L"FontName", face, ini.c_str());
+        setFontSize((picker.iPointSize + 5) / 10);
+    }
+}
+void restore()
+{
+    loading = true;
+    string plain = readFile(txt), rich = readFile(rtf);
+    if (GetFileAttributes(txt.c_str()) != INVALID_FILE_ATTRIBUTES && !ifstream(txt, ios::binary))
+    {
+        MessageBox(nullptr, L"Could not read nota.txt. Check the file permissions.", L"DeskNotes", MB_ICONERROR);
+        PostMessage(host, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (plain.compare(0, 3, "\xef\xbb\xbf") == 0)
+        plain.erase(0, 3);
+    if (!rich.empty())
+    {
+        SETTEXTEX s{ST_DEFAULT, CP_ACP};
+        SendMessage(edit, EM_SETTEXTEX, (WPARAM)&s, (LPARAM)rich.c_str());
+    }
+    if (rich.empty() || utf8() != plain)
+    {
+        int n = MultiByteToWideChar(CP_UTF8, 0, plain.data(), plain.size(), nullptr, 0);
+        wstring w(n, 0);
+        MultiByteToWideChar(CP_UTF8, 0, plain.data(), plain.size(), w.data(), n);
+        SetWindowText(edit, w.c_str());
+    }
+    style(pt);
+    SendMessage(edit, EM_EMPTYUNDOBUFFER, 0, 0);
+    SendMessage(edit, EM_SETSEL, 0, 0);
+    loading = false;
+}
+void format(int id)
+{
+    SetFocus(edit);
+    if (id == Bullet)
+    {
+        PARAFORMAT2 p{};
+        p.cbSize = sizeof(p);
+        SendMessage(edit, EM_GETPARAFORMAT, 0, (LPARAM)&p);
+        p.dwMask = PFM_NUMBERING | PFM_OFFSET | PFM_STARTINDENT;
+        p.wNumbering = p.wNumbering ? 0 : PFN_BULLET;
+        p.dxOffset = p.wNumbering ? 300 : 0;
+        p.dxStartIndent = 0;
+        SendMessage(edit, EM_SETPARAFORMAT, 0, (LPARAM)&p);
+    }
+    else
+    {
+        CHARFORMAT2W c{};
+        c.cbSize = sizeof(c);
+        SendMessage(edit, EM_GETCHARFORMAT, SCF_SELECTION, (LPARAM)&c);
+        c.dwMask = id == Bold ? CFM_BOLD : id == Italic ? CFM_ITALIC
+                                                        : CFM_STRIKEOUT;
+        c.dwEffects ^= c.dwMask;
+        SendMessage(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&c);
+    }
+    changed();
+}
+wstring textRange(LONG start, LONG end)
+{
+    if (end <= start) return {};
+    wstring text(end - start + 1, 0);
+    TEXTRANGEW range{{start, end}, text.data()};
+    text.resize(SendMessage(edit, EM_GETTEXTRANGE, 0, (LPARAM)&range));
+    return text;
+}
+
+bool inList()
+{
+    PARAFORMAT2 p{};
+    p.cbSize = sizeof(p);
+    SendMessage(edit, EM_GETPARAFORMAT, 0, (LPARAM)&p);
+    return p.wNumbering == PFN_BULLET;
+}
+
+// Keep the literal delimiters as the state immediately before Ctrl+Z.
+void convertShortcut(wchar_t marker)
+{
+    CHARRANGE caret{};
+    SendMessage(edit, EM_EXGETSEL, 0, (LPARAM)&caret);
+    LONG end = caret.cpMin;
+    if (end < 2 || end != caret.cpMax) return;
+    bool list = marker == L' ';
+    LONG start = max(0L, end - (list ? 3L : 4096L));
+    auto text = textRange(start, end);
+    if (text.empty() || text.back() != marker) return;
+    if (list)
+    {
+        if ((text != L"- " && text != L"\r- ") || inList()) return;
+        start = end - 2;
+    }
+    else
+    {
+        auto open = text.rfind(marker, text.size() - 2);
+        if (open == wstring::npos || open + 2 >= text.size() ||
+            (open && (iswalnum(text[open-1]) || text[open-1] == marker)) ||
+            iswspace(text[open+1]) || iswspace(text[text.size()-2]) ||
+            text.find_first_of(L"\r\n", open) != wstring::npos) return;
+        start += LONG(open);
+    }
+
+    IUnknown* ole = nullptr;
+    ITextDocument* doc = nullptr;
+    if (!SendMessage(edit, EM_GETOLEINTERFACE, 0, (LPARAM)&ole)) return;
+    // w64devkit does not export IID_ITextDocument in libuuid.
+    constexpr IID documentId{0x8cc497c0,0xa1df,0x11ce,{0x80,0x98,0x00,0xaa,0x00,0x47,0xbe,0x5d}};
+    ole->QueryInterface(documentId, (void**)&doc);
+    ole->Release();
+    if (!doc) return;
+    SendMessage(edit, EM_STOPGROUPTYPING, 0, 0);
+    doc->BeginEditCollection();
+    auto removeRange = [](LONG from, LONG to) {
+        SendMessage(edit, EM_SETSEL, from, to);
+        SendMessage(edit, EM_REPLACESEL, TRUE, (LPARAM)L"");
+    };
+    if (list)
+    {
+        format(Bullet);
+        removeRange(start, end);
+    }
+    else
+    {
+        removeRange(end - 1, end);
+        removeRange(start, start + 1);
+        SendMessage(edit, EM_SETSEL, start, end - 2);
+        CHARFORMAT2W c{};
+        c.cbSize = sizeof(c);
+        c.dwMask = marker == L'*' ? CFM_BOLD : marker == L'_' ? CFM_ITALIC : CFM_STRIKEOUT;
+        c.dwEffects = c.dwMask;
+        SendMessage(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&c);
+        SendMessage(edit, EM_SETSEL, end - 2, end - 2);
+        c.dwEffects = 0;
+        SendMessage(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&c);
+        changed();
+    }
+    doc->EndEditCollection();
+    doc->Release();
+    SendMessage(edit, EM_STOPGROUPTYPING, 0, 0);
+}
+
+bool emptyListItem()
+{
+    if (!inList()) return false;
+    CHARRANGE caret{};
+    SendMessage(edit, EM_EXGETSEL, 0, (LPARAM)&caret);
+    LONG pos = caret.cpMin;
+    if (pos != caret.cpMax || (pos && textRange(pos-1, pos) != L"\r")) return false;
+    auto next = textRange(pos, pos+1);
+    return next.empty() || next == L"\r";
+}
+
+HWND desktop()
+{
+    HWND view = nullptr;
+    EnumWindows([](HWND h, LPARAM p) -> BOOL
+                {
+        auto v=FindWindowEx(h,nullptr,L"SHELLDLL_DefView",nullptr);
+        if(v){
+            wchar_t name[64];GetClassName(h,name,64);
+            if(!lstrcmp(name,L"WorkerW")||!lstrcmp(name,L"Progman")){
+                *(HWND*)p=v;return FALSE;
+            }
+        }
+        return TRUE; }, (LPARAM)&view);
+    return view;
+}
+RECT position(bool reset)
+{
+    RECT a;
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &a, 0);
+    int w = reset ? px(340) : max(px(210), setting(L"W", px(340)));
+    int h = reset ? px(360) : max(px(130), setting(L"H", px(360)));
+    int x = reset ? a.right - w - px(32) : setting(L"X", a.right - w - px(32));
+    int y = reset ? a.top + px(48) : setting(L"Y", a.top + px(48));
+    RECT r{x, y, x + w, y + h};
+    HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfo(mon, &mi);
+    a = mi.rcWork;
+    w = min(w, int(a.right - a.left));
+    h = min(h, int(a.bottom - a.top));
+    x = clamp(x, int(a.left), int(a.right) - w);
+    y = clamp(y, int(a.top), int(a.bottom) - h);
+    return {x, y, x + w, y + h};
+}
+void place(bool reset)
+{
+    RECT r = position(reset);
+    MapWindowPoints(nullptr, GetParent(note), (POINT *)&r, 2);
+    SetWindowPos(note, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+LRESULT CALLBACK editorProc(HWND, UINT, WPARAM, LPARAM);
+WNDPROC original;
+void attach()
+{
+    HWND parent = desktop();
+    if (!parent)
+    {
+        SetTimer(host, 2, 1500, nullptr);
+        return;
+    }
+    KillTimer(host, 2);
+    if (IsWindow(note))
+    {
+        if (GetParent(note) != parent)
+            SetParent(note, parent);
+    }
+    else
+    {
+        note = CreateWindowEx(WS_EX_TOOLWINDOW, L"DeskNote", L"DeskNotes", WS_CHILD | WS_CLIPCHILDREN,
+                              0, 0, 10, 10, parent, nullptr, app, nullptr);
+        edit = CreateWindowEx(0, MSFTEDIT_CLASS, L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
+                              0, 0, 1, 1, note, nullptr, app, nullptr);
+        if (!edit)
+        {
+            MessageBox(nullptr, L"Could not create the note.", L"DeskNotes", MB_ICONERROR);
+            PostQuitMessage(1);
+            return;
+        }
+        original = (WNDPROC)SetWindowLongPtr(edit, GWLP_WNDPROC, (LONG_PTR)editorProc);
+        SendMessage(edit, EM_EXLIMITTEXT, 0, 16000000);
+        SendMessage(edit, EM_SETBKGNDCOLOR, 0, paper);
+        SendMessage(edit, EM_SETEVENTMASK, 0, ENM_CHANGE);
+        restore();
+    }
+    place(false);
+}
+LRESULT CALLBACK editorProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_KEYDOWN && w == VK_RETURN && emptyListItem())
+    {
+        format(Bullet);
+        return 0;
+    }
+    if (m == WM_CHAR)
+    {
+        if (w == L'*' || w == L'_' || w == L'~' || w == L' ')
+        {
+            LRESULT result = CallWindowProc(original, h, m, w, l);
+            convertShortcut(wchar_t(w));
+            return result;
+        }
+    }
+    if (m == WM_KILLFOCUS)
+        save();
+    if (m == WM_MOUSEWHEEL && !(GET_KEYSTATE_WPARAM(w) & MK_CONTROL))
+    {
+        SendMessage(h, EM_LINESCROLL, 0, -3 * GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA);
+        return 0;
+    }
+    if (m == WM_PASTE)
+    {
+        SendMessage(h, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+        return 0;
+    }
+    if (m == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000))
+    {
+        bool shift = GetKeyState(VK_SHIFT) & 0x8000;
+        int id = w == 'B' ? Bold : w == 'I'        ? Italic
+                               : shift && w == 'X' ? Strike
+                               : shift && w == 'L' ? Bullet
+                                                   : 0;
+        if (id)
+        {
+            format(id);
+            return 0;
+        }
+        if (w == 'V')
+        {
+            SendMessage(h, WM_PASTE, 0, 0);
+            return 0;
+        }
+        if (w == 'S')
+        {
+            save();
+            return 0;
+        }
+    }
+    return CallWindowProc(original, h, m, w, l);
+}
+wstring exe;
+bool startup(bool toggle)
+{
+    HKEY key;
+    if (RegOpenKeyEx(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
+                     KEY_QUERY_VALUE | (toggle ? KEY_SET_VALUE : 0), &key))
+        return false;
+    bool on = RegQueryValueEx(key, L"DeskNotes", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    if (toggle)
+    {
+        auto cmd = L"\"" + exe + L"\"";
+        LONG err = on ? RegDeleteValue(key, L"DeskNotes") : RegSetValueEx(key, L"DeskNotes", 0, REG_SZ, (BYTE *)cmd.c_str(), (cmd.size() + 1) * 2);
+        if (err)
+            MessageBox(host, L"Could not change the Windows startup setting.", L"DeskNotes", MB_ICONERROR);
+    }
+    RegCloseKey(key);
+    return on;
+}
+void menu()
+{
+    HMENU pop = CreatePopupMenu();
+    AppendMenu(pop, 0, Show, L"Show Desktop");
+    AppendMenu(pop, 0, OpenFolder, L"Open Note Folder");
+    AppendMenu(pop, MF_SEPARATOR, 0, nullptr);
+    AppendMenu(pop, 0, Color, L"Note Color...");
+    AppendMenu(pop, 0, Font, L"Font...");
+    AppendMenu(pop, 0, FontColor, L"Font Color...");
+    AppendMenu(pop, 0, Smaller, L"Decrease Font Size\tCtrl+-");
+    AppendMenu(pop, 0, Larger, L"Increase Font Size\tCtrl++");
+    AppendMenu(pop, 0, Reset, L"Reset Position");
+#ifndef DESKNOTES_DEBUG
+    AppendMenu(pop, startup(false) ? MF_CHECKED : 0, Startup, L"Start with Windows");
+#endif
+    AppendMenu(pop, MF_SEPARATOR, 0, nullptr);
+    AppendMenu(pop, 0, Quit, L"Exit");
+    POINT p;
+    GetCursorPos(&p);
+    SetForegroundWindow(host);
+    int id = TrackPopupMenu(pop, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, host, nullptr);
+    DestroyMenu(pop);
+    PostMessage(host, WM_NULL, 0, 0);
+    if (id == Quit)
+        SendMessage(host, WM_CLOSE, 0, 0);
+    if (id == OpenFolder)
+        ShellExecute(host, L"open", dir.c_str(), nullptr, nullptr, SW_NORMAL);
+    if (id == Startup)
+        startup(true);
+    if (id == Show)
+        PostMessage(host, WM_COMMAND, Show, 0);
+    if (!IsWindow(note))
+        return;
+    if (id == Reset)
+    {
+        place(true);
+        geometry();
+    }
+    if (id == Font)
+        pickFont();
+    if (id == Smaller || id == Larger)
+        setFontSize(pt + (id == Larger ? 1 : -1));
+    if (id == Color || id == FontColor)
+    {
+        static COLORREF custom[16] = {RGB(255, 242, 169), RGB(200, 243, 215), RGB(203, 230, 255), RGB(255, 213, 228)};
+        CHOOSECOLOR c{};
+        c.lStructSize = sizeof(c);
+        c.hwndOwner = host;
+        c.lpCustColors = custom;
+        c.rgbResult = id == FontColor ? ink : paper;
+        c.Flags = CC_RGBINIT | CC_FULLOPEN;
+        if (ChooseColor(&c))
+        {
+            if (id == FontColor)
+            {
+                ink = c.rgbResult;
+                put(L"FontColor", ink);
+                style(pt);
+                changed();
+                return;
+            }
+            paper = c.rgbResult;
+            put(L"Color", paper);
+            SendMessage(edit, EM_SETBKGNDCOLOR, 0, paper);
+            InvalidateRect(note, nullptr, TRUE);
+        }
+    }
+}
+int button(int x, int y, int width)
+{
+    int d = width - px(7) - x;
+    return y >= px(6) && y < px(33) && d >= 0 && d < 5 * px(28) ? 5 - d / px(28) : 0;
+}
+LRESULT CALLBACK noteProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    static int drag = 0;
+    static RECT initial;
+    static POINT start;
+    RECT r;
+    GetClientRect(h, &r);
+    int x = short(LOWORD(l)), y = short(HIWORD(l)), b = px(6);
+    int edge = (x < b ? 1 : x >= r.right - b ? 2
+                                             : 0) |
+               (y < b ? 4 : y >= r.bottom - b ? 8
+                                              : 0);
+    int btn = button(x, y, r.right);
+    switch (m)
+    {
+    case WM_COMMAND:
+        if (HIWORD(w) == EN_CHANGE)
+            changed();
+        return 0;
+    case WM_SIZE:
+        if (edit)
+            MoveWindow(edit, px(13), px(36), max(1, int(LOWORD(l)) - px(26)), max(1, int(HIWORD(l)) - px(50)), TRUE);
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (!edge && btn)
+        {
+            if (btn == 5)
+                menu();
+            else
+                format(btn);
+            return 0;
+        }
+        drag = edge ? edge : 16;
+        GetCursorPos(&start);
+        GetWindowRect(h, &initial);
+        SetCapture(h);
+        return 0;
+    case WM_MOUSEMOVE:
+    {
+        int e = drag ? drag : edge;
+        SetCursor(LoadCursor(nullptr, e == 5 || e == 10 ? IDC_SIZENWSE : e == 6 || e == 9 ? IDC_SIZENESW
+                                                                     : e & 3              ? IDC_SIZEWE
+                                                                     : e & 12             ? IDC_SIZENS
+                                                                     : btn                ? IDC_HAND
+                                                                                          : IDC_SIZEALL));
+        if (!drag)
+            return 0;
+        POINT p;
+        GetCursorPos(&p);
+        LONG dx = p.x - start.x, dy = p.y - start.y;
+        RECT a = initial;
+        if (drag == 16)
+            OffsetRect(&a, dx, dy);
+        if (drag & 1)
+            a.left = min(a.left + dx, a.right - px(210));
+        if (drag & 2)
+            a.right = max(a.right + dx, a.left + px(210));
+        if (drag & 4)
+            a.top = min(a.top + dy, a.bottom - px(130));
+        if (drag & 8)
+            a.bottom = max(a.bottom + dy, a.top + px(130));
+        MapWindowPoints(nullptr, GetParent(h), (POINT *)&a, 2);
+        MoveWindow(h, a.left, a.top, a.right - a.left, a.bottom - a.top, TRUE);
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (drag)
+            ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+        drag = 0;
+        geometry();
+        return 0;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        HBRUSH bg = CreateSolidBrush(paper);
+        FillRect(dc, &r, bg);
+        DeleteObject(bg);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, failed ? RGB(185, 30, 20) : RGB(99, 83, 39));
+        auto old = SelectObject(dc, fontUI);
+        RECT t{px(12), px(5), r.right - px(148), px(33)};
+        DrawText(dc, failed ? L"Error!" : grip, -1, &t, DT_VCENTER | DT_SINGLELINE);
+        const wchar_t *labels[] = {L"B", L"I", L"S", L"\u2022", L"\u22ef"};
+        for (int i = 0; i < 5; i++)
+        {
+            t.left = r.right - px(7) - (5 - i) * px(28);
+            t.right = t.left + px(28);
+            DrawText(dc, labels[i], -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        SelectObject(dc, old);
+        for (int i = 3; i <= 9; i += 3)
+            for (int j = 3; j + i <= 12; j += 3)
+                SetPixel(dc, r.right - px(i), r.bottom - px(j), RGB(142, 125, 83));
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        save();
+        note = edit = nullptr;
+        if (!closing)
+            SetTimer(host, 2, 1500, nullptr);
+        return 0;
+    }
+    return DefWindowProc(h, m, w, l);
+}
+void addIcon()
+{
+    tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    Shell_NotifyIcon(NIM_ADD, &tray);
+}
+LRESULT CALLBACK controller(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (restartMsg && m == restartMsg)
+    {
+        addIcon();
+        attach();
+        return 0;
+    }
+    switch (m)
+    {
+    case iconMsg:
+        if (l == WM_RBUTTONUP)
+            menu();
+        if (l == WM_LBUTTONUP)
+            PostMessage(h, WM_COMMAND, Show, 0);
+        return 0;
+    case WM_COMMAND:
+        if (w == Show)
+        {
+            IShellDispatch *shell = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&shell))))
+            {
+                shell->MinimizeAll();
+                shell->Release();
+            }
+            SetTimer(h, 3, 350, nullptr);
+        }
+        return 0;
+    case WM_TIMER:
+        if (w == 1)
+            save();
+        if (w == 2)
+            attach();
+        if (w == 3)
+        {
+            KillTimer(h, 3);
+            if (edit)
+                SetFocus(edit);
+        }
+        return 0;
+    case WM_DISPLAYCHANGE:
+        SetTimer(h, 2, 800, nullptr);
+        return 0;
+    case WM_QUERYENDSESSION:
+        save();
+        return TRUE;
+    case WM_CLOSE:
+        if (!save() && MessageBox(h, L"Could not save the note. Exit and lose your changes?", L"DeskNotes", MB_YESNO | MB_DEFBUTTON2) != IDYES)
+            return 0;
+        closing = true;
+        if (note)
+            DestroyWindow(note);
+        Shell_NotifyIcon(NIM_DELETE, &tray);
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProc(h, m, w, l);
+}
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
+{
+    app = instance;
+    SetProcessDPIAware();
+    OleInitialize(nullptr);
+    HANDLE mutex = CreateMutex(nullptr, FALSE, instanceName);
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS)
+        return 0;
+    wchar_t path[MAX_PATH];
+    GetModuleFileName(nullptr, path, MAX_PATH);
+    exe = path;
+    dir = fs::path(path).parent_path();
+    ini = dir / L"config.ini";
+    txt = dir / L"nota.txt";
+    rtf = dir / L"nota.rtf";
+    paper = setting(L"Color", paper);
+    ink = setting(L"FontColor", ink);
+    GetPrivateProfileStringW(L"Note", L"FontName", L"Segoe UI", face, LF_FACESIZE, ini.c_str());
+    pt = clamp(setting(L"FontSize", 12), minPt, maxPt);
+    dpi = GetDpiForSystem();
+    fontUI = CreateFont(-px(15), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    LoadLibrary(L"Msftedit.dll");
+    WNDCLASS wc{};
+    wc.hInstance = app;
+    wc.lpfnWndProc = controller;
+    wc.lpszClassName = L"DeskNotesHost";
+    RegisterClass(&wc);
+    wc.lpfnWndProc = noteProc;
+    wc.lpszClassName = L"DeskNote";
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    RegisterClass(&wc);
+    host = CreateWindowEx(WS_EX_TOOLWINDOW, L"DeskNotesHost", L"DeskNotes", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, app, nullptr);
+    restartMsg = RegisterWindowMessage(L"TaskbarCreated");
+    tray.cbSize = sizeof(tray);
+    tray.hWnd = host;
+    tray.uID = 1;
+    tray.uCallbackMessage = iconMsg;
+    tray.hIcon = (HICON)LoadImageW(app, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, 0);
+    lstrcpy(tray.szTip, trayName);
+    addIcon();
+    attach();
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0) > 0)
+    {
+        if (msg.hwnd == edit && msg.message == WM_KEYDOWN &&
+            (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000))
+        {
+            const auto key = msg.wParam;
+            if (key == VK_OEM_PLUS || key == VK_ADD || key == VK_OEM_MINUS || key == VK_SUBTRACT)
+            {
+                setFontSize(pt + ((key == VK_OEM_PLUS || key == VK_ADD) ? 1 : -1));
+                continue;
+            }
+        }
+        if (!(msg.hwnd == edit && msg.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) && (msg.wParam == 'B' || msg.wParam == 'I' || msg.wParam == 'V' || msg.wParam == 'S' || ((GetKeyState(VK_SHIFT) & 0x8000) && (msg.wParam == 'X' || msg.wParam == 'L')))))
+            TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    DestroyIcon(tray.hIcon);
+    DeleteObject(fontUI);
+    CloseHandle(mutex);
+    OleUninitialize();
+    return msg.wParam;
+}
