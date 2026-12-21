@@ -25,6 +25,10 @@ Starting DeskNotes with Windows is optional. It uses the `DeskNotes` entry under
 | Strikethrough | `~strikethrough~` | Ctrl+S |
 | Bulleted list | A hyphen followed by a space at the start of a paragraph | Ctrl+L |
 
+Press **Ctrl+Enter** to mark the current line as complete or undo the mark. This toggles strikethrough on the entire line, including wrapped text, without inserting a line break.
+
+Choose **Clear striked lines** from the menu to remove fully crossed-out lines and bullet items. Partially crossed-out lines stay in the note. Press **Ctrl+Z** to restore the entire batch.
+
 Keep both markers in the same paragraph. When you type the closing marker, DeskNotes removes the markers and applies the style. Press Ctrl+Z to undo the conversion.
 
 In a list, press Enter to start the next item. Press Enter on an empty item to end the list.

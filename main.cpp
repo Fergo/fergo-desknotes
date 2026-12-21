@@ -44,6 +44,7 @@ enum {
     Bullet,
     Show,
     OpenFolder,
+    ClearStriked,
     Color,
     Font,
     FontColor,
@@ -51,6 +52,7 @@ enum {
     Larger,
     Reset,
     Startup,
+    About,
     Quit
 };
 
@@ -272,6 +274,18 @@ bool inList() {
     return p.wNumbering == PFN_BULLET;
 }
 
+ITextDocument *editorDocument() {
+    IUnknown *ole = nullptr;
+    ITextDocument *doc = nullptr;
+    if (!SendMessage(edit, EM_GETOLEINTERFACE, 0, (LPARAM)&ole))
+        return nullptr;
+    // w64devkit does not export IID_ITextDocument in libuuid.
+    constexpr IID documentId{0x8cc497c0, 0xa1df, 0x11ce, {0x80, 0x98, 0x00, 0xaa, 0x00, 0x47, 0xbe, 0x5d}};
+    ole->QueryInterface(documentId, (void **)&doc);
+    ole->Release();
+    return doc;
+}
+
 // Convert typed markers after RichEdit inserts them so Undo restores the literal text.
 void convertShortcut(wchar_t marker) {
     CHARRANGE caret{};
@@ -300,14 +314,7 @@ void convertShortcut(wchar_t marker) {
         start += LONG(open);
     }
 
-    IUnknown *ole = nullptr;
-    ITextDocument *doc = nullptr;
-    if (!SendMessage(edit, EM_GETOLEINTERFACE, 0, (LPARAM)&ole))
-        return;
-    // w64devkit does not export IID_ITextDocument in libuuid.
-    constexpr IID documentId{0x8cc497c0, 0xa1df, 0x11ce, {0x80, 0x98, 0x00, 0xaa, 0x00, 0x47, 0xbe, 0x5d}};
-    ole->QueryInterface(documentId, (void **)&doc);
-    ole->Release();
+    ITextDocument *doc = editorDocument();
     if (!doc)
         return;
     SendMessage(edit, EM_STOPGROUPTYPING, 0, 0);
@@ -340,6 +347,112 @@ void convertShortcut(wchar_t marker) {
     doc->EndEditCollection();
     doc->Release();
     SendMessage(edit, EM_STOPGROUPTYPING, 0, 0);
+}
+
+// Search for paragraph breaks rather than screen lines so wrapped tasks stay together.
+void toggleCompletedLine() {
+    CHARRANGE saved{};
+    SendMessage(edit, EM_EXGETSEL, 0, (LPARAM)&saved);
+    FINDTEXTEXW boundary{{saved.cpMin, 0}, L"\r", {}};
+    LONG start = SendMessage(edit, EM_FINDTEXTEXW, 0, (LPARAM)&boundary) + 1;
+    boundary.chrg = {saved.cpMin, -1};
+    LONG end = SendMessage(edit, EM_FINDTEXTEXW, FR_DOWN, (LPARAM)&boundary);
+    if (end < 0) {
+        GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
+        end = SendMessage(edit, EM_GETTEXTLENGTHEX, (WPARAM)&length, 0);
+    }
+    if (start >= end)
+        return;
+
+    SendMessage(edit, EM_SETSEL, start, end);
+    CHARFORMAT2W c{};
+    c.cbSize = sizeof(c);
+    SendMessage(edit, EM_GETCHARFORMAT, SCF_SELECTION, (LPARAM)&c);
+    // A partially struck task should become fully complete on the first press.
+    bool complete = (c.dwMask & CFM_STRIKEOUT) && (c.dwEffects & CFE_STRIKEOUT);
+    c.dwMask = CFM_STRIKEOUT;
+    c.dwEffects = complete ? 0 : CFE_STRIKEOUT;
+    SendMessage(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&c);
+    SendMessage(edit, EM_EXSETSEL, 0, (LPARAM)&saved);
+    changed();
+}
+
+void clearStrikedLines() {
+    GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
+    LONG end = SendMessage(edit, EM_GETTEXTLENGTHEX, (WPARAM)&length, 0);
+    if (end <= 0)
+        return;
+
+    ITextDocument *doc = editorDocument();
+    if (!doc)
+        return;
+
+    // Inspect whole paragraphs without moving the user's selection. Mixed formatting
+    // returns tomUndefined, so a single struck word never removes a longer task.
+    wstring text = textRange(0, end);
+    vector<CHARRANGE> removals;
+    for (LONG start = 0; start < end;) {
+        auto separator = text.find(L'\r', start);
+        LONG stop = separator == wstring::npos ? end : LONG(separator);
+        ITextRange *line = nullptr;
+        if (stop > start && SUCCEEDED(doc->Range(start, stop, &line))) {
+            ITextFont *font = nullptr;
+            LONG strike = tomUndefined;
+            if (SUCCEEDED(line->GetFont(&font))) {
+                font->GetStrikeThrough(&strike);
+                font->Release();
+            }
+            line->Release();
+            if (strike == tomTrue) {
+                if (!removals.empty() && removals.back().cpMax == start)
+                    removals.back().cpMax = stop;
+                else
+                    removals.push_back({start, stop});
+                auto &block = removals.back();
+                if (stop < end)
+                    ++block.cpMax;
+                else if (block.cpMin > 0)
+                    --block.cpMin; // The last paragraph has no trailing separator.
+            }
+        }
+        start = stop + 1;
+    }
+
+    // Delete backwards to keep offsets valid and make Ctrl+Z restore the whole batch.
+    if (!removals.empty()) {
+        SendMessage(edit, EM_STOPGROUPTYPING, 0, 0);
+        doc->BeginEditCollection();
+        for (auto it = removals.rbegin(); it != removals.rend(); ++it) {
+            // A final Enter can leave an empty numbered paragraph after the completed items.
+            bool mergeLast = it->cpMax == end && text.back() != L'\r';
+            if (it->cpMax == end && !mergeLast) {
+                SendMessage(edit, EM_SETSEL, end, end);
+                if (inList()) {
+                    mergeLast = true;
+                    if (it->cpMin > 0)
+                        --it->cpMin;
+                }
+            }
+            // RichEdit can transfer the last paragraph's bullet to the preceding heading.
+            // Match the surviving paragraph before deleting the separator.
+            if (mergeLast) {
+                bool keepBullet = false;
+                if (it->cpMin > 0) {
+                    SendMessage(edit, EM_SETSEL, it->cpMin, it->cpMin);
+                    keepBullet = inList();
+                }
+                SendMessage(edit, EM_SETSEL, end, end);
+                if (inList() != keepBullet)
+                    format(Bullet);
+            }
+            SendMessage(edit, EM_EXSETSEL, 0, (LPARAM)&*it);
+            SendMessage(edit, EM_REPLACESEL, TRUE, (LPARAM)L"");
+        }
+        doc->EndEditCollection();
+        SendMessage(edit, EM_STOPGROUPTYPING, 0, 0);
+        changed();
+    }
+    doc->Release();
 }
 
 // Wrapped lines share a paragraph. Check for actual paragraph breaks or document boundaries.
@@ -443,6 +556,11 @@ void attach() {
 }
 
 LRESULT CALLBACK editorProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_KEYDOWN && w == VK_RETURN && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        if (!(l & (1L << 30))) // Ignore key repeats while Enter is held down.
+            toggleCompletedLine();
+        return 0;
+    }
     // Handle Enter before RichEdit inserts another paragraph on keydown.
     if (m == WM_KEYDOWN && w == VK_RETURN && emptyListItem()) {
         format(Bullet);
@@ -505,9 +623,22 @@ bool startup(bool toggle) {
     return on;
 }
 
+void showAbout() {
+    MSGBOXPARAMSW box{};
+    box.cbSize = sizeof(box);
+    box.hwndOwner = host;
+    box.hInstance = app;
+    box.lpszCaption = L"About Fergo DeskNotes";
+    box.lpszText = L"Fergo DeskNotes\nVersion 1.2\n\n\u00A9 2026 Fernando Birck (Fergo)";
+    box.dwStyle = MB_OK | MB_USERICON;
+    box.lpszIcon = MAKEINTRESOURCEW(101);
+    MessageBoxIndirectW(&box);
+}
+
 void menu() {
     HMENU pop = CreatePopupMenu();
     AppendMenu(pop, 0, Show, L"Show Desktop");
+    AppendMenu(pop, 0, ClearStriked, L"Clear striked lines");
     AppendMenu(pop, 0, OpenFolder, L"Open Note Folder");
     AppendMenu(pop, MF_SEPARATOR, 0, nullptr);
     AppendMenu(pop, 0, Color, L"Note Color...");
@@ -520,6 +651,7 @@ void menu() {
     AppendMenu(pop, startup(false) ? MF_CHECKED : 0, Startup, L"Start with Windows");
 #endif
     AppendMenu(pop, MF_SEPARATOR, 0, nullptr);
+    AppendMenu(pop, 0, About, L"About...");
     AppendMenu(pop, 0, Quit, L"Exit");
     POINT p;
     GetCursorPos(&p);
@@ -528,6 +660,8 @@ void menu() {
     int id = TrackPopupMenu(pop, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, host, nullptr);
     DestroyMenu(pop);
     PostMessage(host, WM_NULL, 0, 0);
+    if (id == About)
+        showAbout();
     if (id == Quit)
         SendMessage(host, WM_CLOSE, 0, 0);
     if (id == OpenFolder)
@@ -538,6 +672,8 @@ void menu() {
         PostMessage(host, WM_COMMAND, Show, 0);
     if (!IsWindow(note))
         return;
+    if (id == ClearStriked)
+        clearStrikedLines();
     if (id == Reset) {
         place(true);
         geometry();
@@ -820,7 +956,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         // Skip character generation for shortcuts already handled by the editor.
         if (!(msg.hwnd == edit && msg.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) &&
               (msg.wParam == 'B' || msg.wParam == 'I' || msg.wParam == 'V' || msg.wParam == 'S' ||
-               msg.wParam == 'L')))
+               msg.wParam == 'L' || msg.wParam == VK_RETURN)))
             TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
